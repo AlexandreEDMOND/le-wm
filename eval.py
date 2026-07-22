@@ -1,4 +1,5 @@
 import os
+import json
 import subprocess
 
 os.environ["MUJOCO_GL"] = "egl"
@@ -61,6 +62,37 @@ def get_dataset(cfg, dataset_name):
     )
     return dataset
 
+
+def measure_solver(solver):
+    """Record Phase 1 timing and terminal elite costs for each MPC decision."""
+    planning_times: list[float] = []
+    elite_costs: list[list[float]] = []
+    solve = solver.solve
+
+    def measured_solve(*args, **kwargs):
+        start_time = time.perf_counter()
+        outputs = solve(*args, **kwargs)
+        planning_times.append(time.perf_counter() - start_time)
+        elite_costs.append([float(cost) for cost in outputs["costs"]])
+        return outputs
+
+    solver.solve = measured_solve
+    return planning_times, elite_costs
+
+
+def measure_policy_actions(policy):
+    """Record the range of actions actually sent to the PushT environment."""
+    action_ranges: list[tuple[float, float]] = []
+    get_action = policy.get_action
+
+    def measured_get_action(*args, **kwargs):
+        action = get_action(*args, **kwargs)
+        action_ranges.append((float(np.min(action)), float(np.max(action))))
+        return action
+
+    policy.get_action = measured_get_action
+    return action_ranges
+
 @hydra.main(version_base=None, config_path="./config/eval", config_name="pusht")
 def run(cfg: DictConfig):
     """Run evaluation of dinowm vs random policy."""
@@ -119,7 +151,7 @@ def run(cfg: DictConfig):
     else:
         policy = swm.policy.RandomPolicy()
 
-    results_path = (
+    artifact_dir = (
         Path(swm.data.utils.get_cache_dir(), cfg.policy).parent
         if cfg.policy != "random"
         else Path(__file__).parent
@@ -158,7 +190,18 @@ def run(cfg: DictConfig):
 
     world.set_policy(policy)
 
-    results_path.mkdir(parents=True, exist_ok=True)
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+
+    planning_times, elite_costs = (
+        measure_solver(solver)
+        if cfg.get("phase1_metrics", False) and policy != "random"
+        else ([], [])
+    )
+    action_ranges = (
+        measure_policy_actions(policy)
+        if cfg.get("phase1_metrics", False) and policy != "random"
+        else []
+    )
 
     start_time = time.time()
     metrics = world.evaluate_from_dataset(
@@ -169,13 +212,13 @@ def run(cfg: DictConfig):
         episodes_idx=eval_episodes.tolist(),
         callables=OmegaConf.to_container(cfg.eval.get("callables"), resolve=True),
         save_video=True,
-        video_path=results_path,
+        video_path=artifact_dir,
     )
     end_time = time.time()
     
     print(metrics)
 
-    results_path = results_path / cfg.output.filename
+    results_path = artifact_dir / cfg.output.filename
     results_path.parent.mkdir(parents=True, exist_ok=True)
 
     with results_path.open("a") as f:
@@ -193,6 +236,56 @@ def run(cfg: DictConfig):
             f"lab={git_version(Path(__file__).resolve().parents[2])}; "
             f"lewm={git_version(Path(__file__).resolve().parent)}\n"
         )
+
+    if cfg.get("phase1_metrics", False):
+        if not elite_costs:
+            raise RuntimeError("Phase 1 evaluation did not record any CEM decision.")
+        final_elite_costs = elite_costs[-1]
+        phase1_metrics = {
+            "seed": int(cfg.seed),
+            "episode_rows": [int(index) for index in random_episode_indices],
+            "episode_ids": [int(episode) for episode in eval_episodes],
+            "start_steps": [int(step) for step in eval_start_idx],
+            "success_rate": float(metrics["success_rate"]),
+            "episode_successes": [bool(value) for value in metrics["episode_successes"]],
+            "repeatability_tolerance": OmegaConf.to_container(
+                cfg.repeatability_tolerance, resolve=True
+            ),
+            "cem": {
+                "horizon": int(cfg.plan_config.horizon),
+                "receding_horizon": int(cfg.plan_config.receding_horizon),
+                "action_block": int(cfg.plan_config.action_block),
+                "population": int(cfg.solver.num_samples),
+                "iterations": int(cfg.solver.n_steps),
+                "elite_count": int(cfg.solver.topk),
+                "elite_fraction": float(cfg.solver.topk / cfg.solver.num_samples),
+                "environment_action_low": float(np.min(world.action_space.low)),
+                "environment_action_high": float(np.max(world.action_space.high)),
+            },
+            "planning": {
+                "decisions": len(planning_times),
+                "wall_time_seconds": planning_times,
+                "mean_wall_time_per_mpc_call_seconds": float(np.mean(planning_times)),
+                "mean_wall_time_per_environment_decision_seconds": float(
+                    np.mean(planning_times) / cfg.eval.num_eval
+                ),
+                "mean_wall_time_per_environment_step_seconds": float(
+                    np.sum(planning_times) / (cfg.eval.num_eval * cfg.eval.eval_budget)
+                ),
+            },
+            "executed_action_range": {
+                "low": float(min(action_range[0] for action_range in action_ranges)),
+                "high": float(max(action_range[1] for action_range in action_ranges)),
+            },
+            "final_elite_cost_per_episode": final_elite_costs,
+            "code_version": {
+                "lab": git_version(Path(__file__).resolve().parents[2]),
+                "lewm": git_version(Path(__file__).resolve().parent),
+            },
+        }
+        metrics_path = artifact_dir / cfg.output.metrics_filename
+        metrics_path.write_text(json.dumps(phase1_metrics, indent=2, sort_keys=True))
+        print(f"Phase 1 metrics saved to {metrics_path}")
 
 
 if __name__ == "__main__":

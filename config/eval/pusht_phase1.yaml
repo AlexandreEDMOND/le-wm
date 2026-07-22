@@ -1,0 +1,37 @@
+defaults:
+  - pusht
+  - _self_
+
+# Fixed CEM reference protocol for Phase 1.
+policy: pusht/lewm
+seed: 42
+
+solver:
+  batch_size: 1
+  num_samples: 300
+  var_scale: 1.0
+  n_steps: 30
+  topk: 30
+  device: cuda
+
+plan_config:
+  horizon: 5
+  receding_horizon: 5
+  action_block: 5
+
+eval:
+  num_eval: 5
+  goal_offset_steps: 25
+  eval_budget: 50
+
+phase1_metrics: true
+
+# GPU reductions can slightly change terminal latent costs. Episode selection and
+# success rate must be identical; terminal elite costs are compared relatively.
+repeatability_tolerance:
+  success_rate_percentage_points: 0.0
+  final_elite_cost_relative: 0.10
+
+output:
+  filename: pusht_phase1_results.txt
+  metrics_filename: pusht_phase1_metrics.json
