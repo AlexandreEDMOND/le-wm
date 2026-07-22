@@ -1,4 +1,5 @@
 import os
+import subprocess
 
 os.environ["MUJOCO_GL"] = "egl"
 
@@ -13,6 +14,20 @@ from omegaconf import DictConfig, OmegaConf
 from sklearn import preprocessing
 from torchvision.transforms import v2 as transforms
 import stable_worldmodel as swm
+
+
+def git_version(path: Path) -> str:
+    """Return the commit plus a dirty marker for reproducible evaluation logs."""
+    try:
+        commit = subprocess.check_output(
+            ["git", "-C", str(path), "rev-parse", "HEAD"], text=True
+        ).strip()
+        is_dirty = subprocess.run(
+            ["git", "-C", str(path), "diff", "--quiet"], check=False
+        ).returncode != 0
+        return f"{commit}{'-dirty' if is_dirty else ''}"
+    except (OSError, subprocess.CalledProcessError):
+        return "unavailable"
 
 def img_transform(cfg):
     transform = transforms.Compose(
@@ -85,7 +100,12 @@ def run(cfg: DictConfig):
     policy = cfg.get("policy", "random")
 
     if policy != "random":
-        model = swm.wm.utils.load_pretrained(cfg.policy)
+        # stable-worldmodel 0.0.x exposes the checkpoint loader from
+        # ``policy``; newer releases moved it to ``wm.utils``.
+        if hasattr(swm.wm, "utils"):
+            model = swm.wm.utils.load_pretrained(cfg.policy)
+        else:
+            model = swm.policy.AutoCostModel(cfg.policy)
         model = model.to("cuda")
         model = model.eval()
         model.requires_grad_(False)
@@ -141,14 +161,15 @@ def run(cfg: DictConfig):
     results_path.mkdir(parents=True, exist_ok=True)
 
     start_time = time.time()
-    metrics = world.evaluate(
+    metrics = world.evaluate_from_dataset(
         dataset=dataset,
         start_steps=eval_start_idx.tolist(),
-        goal_offset=cfg.eval.goal_offset_steps,
+        goal_offset_steps=cfg.eval.goal_offset_steps,
         eval_budget=cfg.eval.eval_budget,
         episodes_idx=eval_episodes.tolist(),
         callables=OmegaConf.to_container(cfg.eval.get("callables"), resolve=True),
-        video=results_path,
+        save_video=True,
+        video_path=results_path,
     )
     end_time = time.time()
     
@@ -167,6 +188,11 @@ def run(cfg: DictConfig):
         f.write("==== RESULTS ====\n")
         f.write(f"metrics: {metrics}\n")
         f.write(f"evaluation_time: {end_time - start_time} seconds\n")
+        f.write(
+            "code_version: "
+            f"lab={git_version(Path(__file__).resolve().parents[2])}; "
+            f"lewm={git_version(Path(__file__).resolve().parent)}\n"
+        )
 
 
 if __name__ == "__main__":
