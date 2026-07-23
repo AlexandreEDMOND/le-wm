@@ -1,0 +1,24 @@
+defaults:
+  - pusht_phase1
+  - _self_
+
+# Phase 2 uses the Phase 1 protocol unchanged; only the solver records a
+# lossless trace of each CEM decision and iteration.
+solver:
+  _target_: cem_trace.TracedCEMSolver
+  model: ???
+  batch_size: 1
+  num_samples: 300
+  var_scale: 1.0
+  n_steps: 30
+  topk: 30
+  device: cuda
+  seed: ${seed}
+  trace_enabled: true
+  trace_dir: ${oc.env:STABLEWM_HOME}/pusht/cem_traces
+
+output:
+  filename: pusht_phase2_results.txt
+  metrics_filename: pusht_phase2_metrics.json
+
+phase_metrics_label: Phase 2

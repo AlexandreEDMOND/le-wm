@@ -285,7 +285,8 @@ def run(cfg: DictConfig):
         }
         metrics_path = artifact_dir / cfg.output.metrics_filename
         metrics_path.write_text(json.dumps(phase1_metrics, indent=2, sort_keys=True))
-        print(f"Phase 1 metrics saved to {metrics_path}")
+        phase_label = cfg.get("phase_metrics_label", "Phase 1")
+        print(f"{phase_label} metrics saved to {metrics_path}")
 
 
 if __name__ == "__main__":

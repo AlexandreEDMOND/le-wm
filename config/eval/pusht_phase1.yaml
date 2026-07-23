@@ -25,6 +25,7 @@ eval:
   eval_budget: 50
 
 phase1_metrics: true
+phase_metrics_label: Phase 1
 
 # GPU reductions can slightly change terminal latent costs. Episode selection and
 # success rate must be identical; terminal elite costs are compared relatively.
