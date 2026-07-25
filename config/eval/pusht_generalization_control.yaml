@@ -1,0 +1,19 @@
+defaults:
+  - pusht_phase1
+  - _self_
+
+# Fixed episode/start lists are supplied by scripts/run_generalization_control.py.
+eval:
+  num_eval: 4
+  goal_offset_steps: 25
+  eval_budget: 50
+  fixed_episode_ids: []
+  fixed_start_steps: []
+  save_video: false
+  video_subdir: generalization_control
+
+phase_metrics_label: Generalization control
+
+output:
+  filename: generalization_control_results.txt
+  metrics_filename: generalization_control_metrics.json

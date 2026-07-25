@@ -93,6 +93,102 @@ def measure_policy_actions(policy):
     policy.get_action = measured_get_action
     return action_ranges
 
+
+def record_control_state_errors(world):
+    """Record goal errors after every environment step without changing control."""
+    history = []
+    step = world.step
+
+    def recorded_step(*args, **kwargs):
+        result = step(*args, **kwargs)
+        state = np.asarray(world.infos["state"])[:, -1].copy()
+        goal_state = np.asarray(world.infos["goal_state"])[:, -1].copy()
+        position_error = np.linalg.norm(state[:, :4] - goal_state[:, :4], axis=1)
+        block_position_error = np.linalg.norm(
+            state[:, 2:4] - goal_state[:, 2:4], axis=1
+        )
+        angle_difference = np.abs(state[:, 4] - goal_state[:, 4])
+        angle_error = np.minimum(
+            angle_difference, 2 * np.pi - angle_difference
+        )
+        # PushT succeeds when both ratios are strictly below one.
+        normalized_goal_error = np.maximum(
+            position_error / 20.0, angle_error / (np.pi / 9)
+        )
+        history.append(
+            {
+                "position_error": position_error,
+                "block_position_error": block_position_error,
+                "angle_error": angle_error,
+                "normalized_goal_error": normalized_goal_error,
+            }
+        )
+        return result
+
+    world.step = recorded_step
+    return history
+
+
+def record_phase2_execution(policy):
+    """Link every post-processed PushT action to the CEM decision that chose it."""
+    if not hasattr(policy.solver, "last_trace_path") and not hasattr(
+        policy.solver, "_decision_index"
+    ):
+        raise TypeError("Phase 2 execution recording requires TracedCEMSolver.")
+
+    executions = {}
+    get_action = policy.get_action
+
+    def recorded_get_action(*args, **kwargs):
+        action = get_action(*args, **kwargs)
+        decision_index = getattr(policy.solver, "last_trace_decision_index", None)
+        trace_path = getattr(policy.solver, "last_trace_path", None)
+        if decision_index is not None and trace_path is not None:
+            event = executions.setdefault(
+                int(decision_index),
+                {
+                    "trace_path": Path(trace_path),
+                    "policy_step_indices": [],
+                    "actions_postprocessed": [],
+                },
+            )
+            event["policy_step_indices"].append(
+                sum(len(value["policy_step_indices"]) for value in executions.values())
+            )
+            event["actions_postprocessed"].append(np.asarray(action).tolist())
+        return action
+
+    policy.get_action = recorded_get_action
+    return executions
+
+
+def write_phase2_execution_metadata(
+    executions, eval_episodes, eval_start_idx, eval_budget, artifact_dir
+):
+    """Attach exact episode/step/action provenance to every decision trace."""
+    for decision_index, event in executions.items():
+        trace_path = event["trace_path"]
+        metadata_path = trace_path.with_suffix(".json")
+        metadata = json.loads(metadata_path.read_text())
+        steps = event["policy_step_indices"]
+        if not steps:
+            continue
+        metadata["execution"] = {
+            "policy_step_indices": [int(step) for step in steps],
+            "rollout_frame_index": int(steps[0]),
+            "episode_ids": [int(value) for value in eval_episodes],
+            "episode_start_steps": [int(value) for value in eval_start_idx],
+            "episode_decision_steps": [int(value + steps[0]) for value in eval_start_idx],
+            "eval_budget": int(eval_budget),
+            "rollout_files": [
+                str(Path(artifact_dir) / f"rollout_{index}.mp4")
+                for index in range(len(eval_episodes))
+            ],
+            # Shape: (environment step since this MPC decision, environment, 2).
+            "actions_postprocessed": event["actions_postprocessed"],
+        }
+        metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+
 @hydra.main(version_base=None, config_path="./config/eval", config_name="pusht")
 def run(cfg: DictConfig):
     """Run evaluation of dinowm vs random policy."""
@@ -167,18 +263,46 @@ def run(cfg: DictConfig):
         [max_start_idx_dict[ep_id] for ep_id in dataset.get_col_data(col_name)]
     )
 
-    # remove all the lines of dataset for which dataset['step_idx'] > max_start_per_row
-    valid_mask = dataset.get_col_data("step_idx") <= max_start_per_row
-    valid_indices = np.nonzero(valid_mask)[0]
-    print(valid_mask.sum(), "valid starting points found for evaluation.")
+    episode_column = dataset.get_col_data(col_name)
+    step_column = dataset.get_col_data("step_idx")
+    fixed_episodes = cfg.eval.get("fixed_episode_ids")
+    fixed_starts = cfg.eval.get("fixed_start_steps")
+    if fixed_episodes:
+        fixed_episodes = np.asarray(fixed_episodes, dtype=np.int64)
+        fixed_starts = np.asarray(fixed_starts, dtype=np.int64)
+        if len(fixed_episodes) != cfg.eval.num_eval or len(fixed_starts) != cfg.eval.num_eval:
+            raise ValueError(
+                "fixed_episode_ids and fixed_start_steps must match eval.num_eval"
+            )
+        selected = []
+        for episode, start in zip(fixed_episodes, fixed_starts):
+            matches = np.nonzero(
+                (episode_column == episode) & (step_column == start)
+            )[0]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Could not resolve exactly one row for episode={episode}, step={start}"
+                )
+            if start > max_start_idx_dict[episode]:
+                raise ValueError(
+                    f"Fixed start {start} is invalid for episode {episode}"
+                )
+            selected.append(int(matches[0]))
+        random_episode_indices = np.sort(np.asarray(selected, dtype=np.int64))
+        print("Using fixed evaluation rows:", random_episode_indices)
+    else:
+        # remove all lines for which the requested goal would exceed the episode
+        valid_mask = step_column <= max_start_per_row
+        valid_indices = np.nonzero(valid_mask)[0]
+        print(valid_mask.sum(), "valid starting points found for evaluation.")
 
-    g = np.random.default_rng(cfg.seed)
-    random_episode_indices = g.choice(
-        len(valid_indices) - 1, size=cfg.eval.num_eval, replace=False
-    )
+        g = np.random.default_rng(cfg.seed)
+        random_episode_indices = g.choice(
+            len(valid_indices) - 1, size=cfg.eval.num_eval, replace=False
+        )
 
-    # sort increasingly to avoid issues with HDF5Dataset indexing
-    random_episode_indices = np.sort(valid_indices[random_episode_indices])
+        # sort increasingly to avoid issues with HDF5Dataset indexing
+        random_episode_indices = np.sort(valid_indices[random_episode_indices])
 
     print(random_episode_indices)
 
@@ -202,6 +326,16 @@ def run(cfg: DictConfig):
         if cfg.get("phase1_metrics", False) and policy != "random"
         else []
     )
+    control_state_history = (
+        record_control_state_errors(world)
+        if cfg.get("phase1_metrics", False) and policy != "random"
+        else []
+    )
+    phase2_executions = (
+        record_phase2_execution(policy)
+        if cfg.get("phase2_trace_metadata", False) and policy != "random"
+        else {}
+    )
 
     start_time = time.time()
     metrics = world.evaluate_from_dataset(
@@ -211,10 +345,18 @@ def run(cfg: DictConfig):
         eval_budget=cfg.eval.eval_budget,
         episodes_idx=eval_episodes.tolist(),
         callables=OmegaConf.to_container(cfg.eval.get("callables"), resolve=True),
-        save_video=True,
-        video_path=artifact_dir,
+        save_video=bool(cfg.eval.get("save_video", True)),
+        video_path=artifact_dir / cfg.eval.get("video_subdir", ""),
     )
     end_time = time.time()
+    if phase2_executions:
+        write_phase2_execution_metadata(
+            phase2_executions,
+            eval_episodes,
+            eval_start_idx,
+            cfg.eval.eval_budget,
+            artifact_dir,
+        )
     
     print(metrics)
 
@@ -241,6 +383,27 @@ def run(cfg: DictConfig):
         if not elite_costs:
             raise RuntimeError("Phase 1 evaluation did not record any CEM decision.")
         final_elite_costs = elite_costs[-1]
+        state = np.asarray(world.infos["state"])[:, -1]
+        goal_state = np.asarray(world.infos["goal_state"])[:, -1]
+        block_position_error = np.linalg.norm(
+            state[:, 2:4] - goal_state[:, 2:4], axis=1
+        )
+        block_angle_difference = np.abs(state[:, 4] - goal_state[:, 4])
+        block_angle_error = np.minimum(
+            block_angle_difference, 2 * np.pi - block_angle_difference
+        )
+        if not control_state_history:
+            raise RuntimeError("Phase 1 evaluation did not record state errors.")
+        normalized_history = np.stack(
+            [row["normalized_goal_error"] for row in control_state_history]
+        )
+        best_steps = normalized_history.argmin(axis=0)
+        environments = np.arange(cfg.eval.num_eval)
+
+        def at_best_step(key):
+            values = np.stack([row[key] for row in control_state_history])
+            return values[best_steps, environments]
+
         phase1_metrics = {
             "seed": int(cfg.seed),
             "episode_rows": [int(index) for index in random_episode_indices],
@@ -248,6 +411,26 @@ def run(cfg: DictConfig):
             "start_steps": [int(step) for step in eval_start_idx],
             "success_rate": float(metrics["success_rate"]),
             "episode_successes": [bool(value) for value in metrics["episode_successes"]],
+            "final_state_distance_per_episode": np.linalg.norm(
+                state - goal_state, axis=1
+            ).tolist(),
+            "final_block_position_error_px_per_episode": block_position_error.tolist(),
+            "final_block_angle_error_deg_per_episode": np.degrees(
+                block_angle_error
+            ).tolist(),
+            "best_goal_step_per_episode": best_steps.tolist(),
+            "best_normalized_goal_error_per_episode": at_best_step(
+                "normalized_goal_error"
+            ).tolist(),
+            "best_position_error_px_per_episode": at_best_step(
+                "position_error"
+            ).tolist(),
+            "best_block_position_error_px_per_episode": at_best_step(
+                "block_position_error"
+            ).tolist(),
+            "best_block_angle_error_deg_per_episode": np.degrees(
+                at_best_step("angle_error")
+            ).tolist(),
             "repeatability_tolerance": OmegaConf.to_container(
                 cfg.repeatability_tolerance, resolve=True
             ),

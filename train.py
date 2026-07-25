@@ -1,4 +1,5 @@
 import os
+import json
 from functools import partial
 from pathlib import Path
 
@@ -7,11 +8,16 @@ import lightning as pl
 import stable_pretraining as spt
 import stable_worldmodel as swm
 import torch
-from lightning.pytorch.loggers import WandbLogger
+from lightning.pytorch.loggers import CSVLogger, WandbLogger
 from omegaconf import OmegaConf, open_dict
 
 from module import SIGReg
-from utils import get_column_normalizer, get_img_preprocessor, SaveCkptCallback
+from utils import (
+    Phase4ResourceCallback,
+    SaveCkptCallback,
+    get_column_normalizer,
+    get_img_preprocessor,
+)
 
 
 def lejepa_forward(self, batch, stage, cfg):
@@ -40,7 +46,12 @@ def lejepa_forward(self, batch, stage, cfg):
     output["sigreg_loss"]= self.sigreg(emb.transpose(0, 1))
     output["loss"] = output["pred_loss"] + lambd * output["sigreg_loss"]  
 
-    losses_dict = {f"{stage}/{k}": v.detach() for k, v in output.items() if "loss" in k}
+    losses_dict = {
+        f"{stage}/L_prediction": output["pred_loss"].detach(),
+        f"{stage}/L_SIGReg": output["sigreg_loss"].detach(),
+        f"{stage}/loss": output["loss"].detach(),
+        f"{stage}/embedding_std_mean": emb.detach().std(dim=(0, 1)).mean(),
+    }
     self.log_dict(losses_dict, on_step=True, sync_dist=True)
     return output
 
@@ -53,7 +64,7 @@ def run(cfg):
     dataset_cfg = OmegaConf.to_container(cfg.data.dataset, resolve=True)
     dataset_name = dataset_cfg.pop("name")
     cache_dir = os.environ.get("LOCAL_DATASET_DIR", None)
-    dataset = swm.data.load_dataset(
+    dataset = swm.data.HDF5Dataset(
         dataset_name, transform=None, cache_dir=cache_dir, **dataset_cfg
     )
     transforms = [get_img_preprocessor(source='pixels', target='pixels', img_size=cfg.img_size)]
@@ -106,7 +117,9 @@ def run(cfg):
     ##########################
 
     run_id = cfg.get("subdir") or ""
-    run_dir = Path(swm.data.utils.get_cache_dir(sub_folder='checkpoints'), run_id)
+    # stable-worldmodel 0.0.x does not support ``sub_folder`` on
+    # get_cache_dir; keep the intended run layout explicitly.
+    run_dir = Path(swm.data.utils.get_cache_dir(), "checkpoints", run_id)
 
     logger = None
     if cfg.wandb.enabled:
@@ -116,14 +129,27 @@ def run(cfg):
     run_dir.mkdir(parents=True, exist_ok=True)
     with open(run_dir / "config.yaml", "w") as f:
         OmegaConf.save(cfg, f)
+    environment = {
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "cuda_available": torch.cuda.is_available(),
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+    }
+    (run_dir / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")
 
     object_dump_callback = SaveCkptCallback(
         run_name=cfg.output_model_name, cfg=cfg.model, epoch_interval=1,
     )
 
+    if logger is None:
+        logger = CSVLogger(save_dir=run_dir, name="metrics", version="")
+
     trainer = pl.Trainer(
         **cfg.trainer,
-        callbacks=[object_dump_callback],
+        callbacks=[
+            object_dump_callback,
+            Phase4ResourceCallback(run_dir / "phase4_metrics.jsonl"),
+        ],
         num_sanity_val_steps=1,
         logger=logger,
         enable_checkpointing=True,
@@ -134,6 +160,7 @@ def run(cfg):
         trainer=trainer,
         module=world_model,
         data=data_module,
+        seed=int(cfg.seed),
         ckpt_path=ckpt_path if ckpt_path.exists() else None,
     )
 

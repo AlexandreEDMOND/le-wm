@@ -184,6 +184,8 @@ class TracedCEMSolver(CEMSolver):
         }
         trace_path = self._write_trace(trace, metadata)
         self._decision_index += 1
+        self.last_trace_path = trace_path
+        self.last_trace_decision_index = decision_index
 
         outputs["actions"] = mean.detach().cpu()
         outputs["mean"] = [mean.detach().cpu()]

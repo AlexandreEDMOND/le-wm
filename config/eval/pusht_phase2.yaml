@@ -22,3 +22,4 @@ output:
   metrics_filename: pusht_phase2_metrics.json
 
 phase_metrics_label: Phase 2
+phase2_trace_metadata: true

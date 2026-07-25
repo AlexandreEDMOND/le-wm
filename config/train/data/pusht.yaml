@@ -1,7 +1,8 @@
 dataset:
   num_steps: ${eval:'${num_preds} + ${history_size}'}
   frameskip: 5
-  name: pusht_expert_train.lance
+  # Phase 0 downloads and validates the official HDF5 asset.
+  name: pusht_expert_train
   keys_to_load:
     - pixels
     - action
