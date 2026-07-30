@@ -10,6 +10,7 @@ from stable_worldmodel.solver import CEMSolver
 from stable_worldmodel.policy import PlanConfig
 
 from cem_trace import TracedCEMSolver
+from on_policy import SELECTED_PLAN_SCHEMA_VERSION, read_versioned_npz
 
 
 class DummyCostModel:
@@ -83,6 +84,30 @@ class TracedCEMSolverTest(unittest.TestCase):
                 self.assertTrue(
                     self.action_space.contains(action.numpy().reshape(1, 2).astype(np.float32))
                 )
+
+    def test_selected_plan_is_final_mean_and_does_not_change_cem(self):
+        reference = CEMSolver(
+            model=DummyCostModel(), batch_size=1, num_samples=8, n_steps=3,
+            topk=2, device="cpu", seed=17,
+        )
+        reference.configure(action_space=self.action_space, n_envs=2, config=self.config)
+        with tempfile.TemporaryDirectory() as directory:
+            traced = TracedCEMSolver(
+                model=DummyCostModel(), batch_size=1, num_samples=8, n_steps=3,
+                topk=2, device="cpu", seed=17, trace_dir=directory,
+                trace_enabled=False, selected_plan_enabled=True,
+            )
+            traced.configure(action_space=self.action_space, n_envs=2, config=self.config)
+            expected = reference.solve(self.info.copy())
+            actual = traced.solve(self.info.copy())
+            torch.testing.assert_close(expected["actions"], actual["actions"])
+            arrays, metadata = read_versioned_npz(
+                Path(actual["selected_plan_path"]), SELECTED_PLAN_SCHEMA_VERSION
+            )
+            np.testing.assert_allclose(arrays["normalized_actions"], actual["actions"].numpy())
+            self.assertEqual(arrays["predicted_emb"].shape, (2, 3, 1))
+            self.assertEqual(metadata["model_rollouts_cem"], 24)
+            self.assertEqual(metadata["model_rollouts_final_plan_inference"], 1)
 
 
 if __name__ == "__main__":

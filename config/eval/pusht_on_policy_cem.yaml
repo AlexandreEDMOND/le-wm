@@ -1,0 +1,39 @@
+defaults:
+  - pusht_phase1
+  - _self_
+
+# The full 169 MB population traces are intentionally disabled: this milestone
+# needs the final CEM plan and factual execution, not every discarded branch.
+solver:
+  _target_: cem_trace.TracedCEMSolver
+  model: ???
+  batch_size: 1
+  num_samples: 300
+  var_scale: 1.0
+  n_steps: 30
+  topk: 30
+  device: cuda
+  seed: ${seed}
+  trace_enabled: false
+  trace_dir: ${oc.env:STABLEWM_HOME}/pusht/on_policy_cem/traces_unused
+  selected_plan_enabled: true
+  selected_plan_dir: ${oc.env:STABLEWM_HOME}/pusht/on_policy_cem/plans
+
+# Filled by scripts/run_on_policy_cem_error.py for each paired batch.
+eval:
+  num_eval: 1
+  goal_offset_steps: 25
+  eval_budget: 50
+  fixed_episode_ids: []
+  fixed_start_steps: []
+  save_video: false
+
+on_policy_recording: true
+on_policy_artifact_dir: ${oc.env:STABLEWM_HOME}/pusht/on_policy_cem/raw
+on_policy_artifact_filename: execution.npz
+
+phase_metrics_label: On-policy CEM
+
+output:
+  filename: on_policy_results.txt
+  metrics_filename: on_policy_metrics.json

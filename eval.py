@@ -1,6 +1,7 @@
 import os
 import json
 import subprocess
+import hashlib
 
 os.environ["MUJOCO_GL"] = "egl"
 
@@ -16,6 +17,8 @@ from sklearn import preprocessing
 from torchvision.transforms import v2 as transforms
 import stable_worldmodel as swm
 
+from on_policy import EXECUTION_SCHEMA_VERSION, write_npz_with_metadata
+
 
 def git_version(path: Path) -> str:
     """Return the commit plus a dirty marker for reproducible evaluation logs."""
@@ -29,6 +32,14 @@ def git_version(path: Path) -> str:
         return f"{commit}{'-dirty' if is_dirty else ''}"
     except (OSError, subprocess.CalledProcessError):
         return "unavailable"
+
+
+def git_commit(path: Path) -> str:
+    """Return a clean commit SHA, failing rather than publishing dirty provenance."""
+    version = git_version(path)
+    if version == "unavailable" or version.endswith("-dirty"):
+        raise RuntimeError(f"On-policy evaluation requires a clean Git tree: {path}")
+    return version
 
 def img_transform(cfg):
     transform = transforms.Compose(
@@ -189,6 +200,134 @@ def write_phase2_execution_metadata(
         }
         metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
 
+
+def checkpoint_sha256(policy_name: str) -> str:
+    """Hash the resolved checkpoint when it is a local file, else report unavailable."""
+    candidates = [
+        Path(swm.data.utils.get_cache_dir()) / f"{policy_name}_object.ckpt",
+        Path(swm.data.utils.get_cache_dir()) / policy_name / "weights.pt",
+    ]
+    for path in candidates:
+        if path.is_file():
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            return digest.hexdigest()
+    return "unavailable"
+
+
+class OnPolicyExecutionRecorder:
+    """Capture only the factual PushT trajectory and selected-plan references."""
+
+    def __init__(self, world, policy):
+        self.world = world
+        self.policy = policy
+        self.frames: list[np.ndarray] = []
+        self.states: list[np.ndarray] = []
+        self.actions_postprocessed: list[np.ndarray] = []
+        self.actions_normalized: list[np.ndarray] = []
+        self.decision_indices: list[int] = []
+        self.selected_plan_files: dict[int, str] = {}
+        self._current_decision_index = -1
+        self._wrap()
+
+    def _snapshot(self) -> None:
+        self.frames.append(np.asarray(self.world.infos["pixels"])[:, -1].copy())
+        self.states.append(np.asarray(self.world.infos["state"])[:, -1].copy())
+
+    def _wrap(self) -> None:
+        original_get_action = self.policy.get_action
+        original_step = self.world.step
+
+        def get_action(*args, **kwargs):
+            action = original_get_action(*args, **kwargs)
+            decision = getattr(
+                self.policy.solver, "last_selected_plan_decision_index", None
+            )
+            selected_path = getattr(self.policy.solver, "last_selected_plan_path", None)
+            if decision is not None and selected_path is not None:
+                self._current_decision_index = int(decision)
+                self.selected_plan_files[int(decision)] = str(selected_path)
+            if self._current_decision_index < 0:
+                raise RuntimeError("On-policy recorder observed an action before CEM planned")
+            physical = np.asarray(action).copy()
+            self.actions_postprocessed.append(physical)
+            if "action" in self.policy.process:
+                normalized = self.policy.process["action"].transform(
+                    physical.reshape(-1, physical.shape[-1])
+                ).reshape(physical.shape)
+            else:
+                normalized = physical.copy()
+            self.actions_normalized.append(np.asarray(normalized).copy())
+            self.decision_indices.append(self._current_decision_index)
+            return action
+
+        def step(*args, **kwargs):
+            if not self.frames:
+                self._snapshot()
+            result = original_step(*args, **kwargs)
+            self._snapshot()
+            return result
+
+        self.policy.get_action = get_action
+        self.world.step = step
+
+    def write(
+        self,
+        path: Path,
+        *,
+        episode_ids: np.ndarray,
+        start_steps: np.ndarray,
+        seeds: np.ndarray | None,
+        resolved_config: dict,
+        code_versions: dict[str, str],
+        checkpoint_hash: str,
+        evaluation_results: dict,
+        planning_times_seconds: list[float],
+        cem_seed: int,
+    ) -> None:
+        if len(self.frames) != len(self.actions_postprocessed) + 1:
+            raise RuntimeError("Expected exactly one more factual frame than action")
+        arrays = {
+            # (environment, elementary time, ...) makes per-episode extraction cheap.
+            "observations": np.stack(self.frames, axis=1),
+            "states": np.stack(self.states, axis=1),
+            "actions_postprocessed": np.stack(self.actions_postprocessed, axis=1),
+            "actions_normalized": np.stack(self.actions_normalized, axis=1),
+            "decision_index_per_action": np.broadcast_to(
+                np.asarray(self.decision_indices, dtype=np.int64)[None, :],
+                (len(episode_ids), len(self.decision_indices)),
+            ).copy(),
+            "episode_ids": np.asarray(episode_ids, dtype=np.int64),
+            "start_steps": np.asarray(start_steps, dtype=np.int64),
+        }
+        if seeds is not None:
+            arrays["seeds"] = np.asarray(seeds)
+        metadata = {
+            "schema_version": EXECUTION_SCHEMA_VERSION,
+            "factual_only": True,
+            "observation_semantics": "raw PushT RGB observations before action 0 through after the final action",
+            "action_semantics": "actions_postprocessed are exactly the arrays returned by WorldModelPolicy to PushT",
+            "decision_index_semantics": "selected CEM plan responsible for each executed elementary action",
+            "selected_plan_files": self.selected_plan_files,
+            "resolved_config": resolved_config,
+            "code_versions": code_versions,
+            "checkpoint_sha256": checkpoint_hash,
+            "cem_seed": int(cem_seed),
+            "planning_times_seconds_per_batch_mpc_call": planning_times_seconds,
+            "planning_time_units": (
+                "Each value is one solver.solve wall time for the whole vectorized "
+                "evaluation batch, not a per-environment time."
+            ),
+            "evaluation_results": {
+                "episode_successes": [bool(value) for value in evaluation_results["episode_successes"]],
+                "success_rate": float(evaluation_results["success_rate"]),
+            },
+            "array_shapes": {key: list(value.shape) for key, value in arrays.items()},
+        }
+        write_npz_with_metadata(path, arrays, metadata)
+
 @hydra.main(version_base=None, config_path="./config/eval", config_name="pusht")
 def run(cfg: DictConfig):
     """Run evaluation of dinowm vs random policy."""
@@ -336,6 +475,11 @@ def run(cfg: DictConfig):
         if cfg.get("phase2_trace_metadata", False) and policy != "random"
         else {}
     )
+    on_policy_recorder = (
+        OnPolicyExecutionRecorder(world, policy)
+        if cfg.get("on_policy_recording", False) and policy != "random"
+        else None
+    )
 
     start_time = time.time()
     metrics = world.evaluate_from_dataset(
@@ -356,6 +500,23 @@ def run(cfg: DictConfig):
             eval_start_idx,
             cfg.eval.eval_budget,
             artifact_dir,
+        )
+    if on_policy_recorder is not None:
+        raw_dir = Path(cfg.on_policy_artifact_dir)
+        on_policy_recorder.write(
+            raw_dir / cfg.get("on_policy_artifact_filename", "execution.npz"),
+            episode_ids=eval_episodes,
+            start_steps=eval_start_idx,
+            seeds=metrics.get("seeds"),
+            resolved_config=OmegaConf.to_container(cfg, resolve=True),
+            code_versions={
+                "lab": git_commit(Path(__file__).resolve().parents[2]),
+                "lewm": git_commit(Path(__file__).resolve().parent),
+            },
+            checkpoint_hash=checkpoint_sha256(str(cfg.policy)),
+            evaluation_results=metrics,
+            planning_times_seconds=[float(value) for value in planning_times],
+            cem_seed=int(cfg.seed),
         )
     
     print(metrics)
