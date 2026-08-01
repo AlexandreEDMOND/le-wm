@@ -77,6 +77,12 @@ class TracedCEMSolverTest(unittest.TestCase):
                     )
             self.assertEqual(metadata["schema_version"], 1)
             self.assertEqual(metadata["cem_iterations"], 3)
+            self.assertEqual(metadata["environment_batch_slices"], [[0, 1], [1, 2]])
+            timings = metadata["cem_iteration_seconds_per_batch"]
+            self.assertEqual(len(timings), 2)
+            self.assertTrue(all(len(batch) == 3 for batch in timings))
+            self.assertTrue(all(value >= 0.0 for batch in timings for value in batch))
+            self.assertIn("CUDA is synchronized", metadata["cem_timing_semantics"])
 
             # The first action in every returned plan is reshaped directly into
             # the environment action space by WorldModelPolicy.

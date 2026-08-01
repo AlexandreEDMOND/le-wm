@@ -129,7 +129,7 @@ class TracedCEMSolver(CEMSolver):
         if not self.trace_enabled and not self.selected_plan_enabled:
             return super().solve(info_dict, init_action)
 
-        start_time = time.time()
+        start_time = time.perf_counter()
         outputs = {"costs": [], "mean": [], "var": []}
         mean, var = self.init_action_distrib(init_action)
         mean = mean.to(self.device)
@@ -138,6 +138,12 @@ class TracedCEMSolver(CEMSolver):
         # One list per CEM iteration. A solver can process environments in
         # batches, so each iteration is concatenated only after all batches.
         records: list[list[dict[str, np.ndarray]]] = [[] for _ in range(self.n_steps)]
+        # Each value measures only one CEM update (sampling, model rollout,
+        # elite selection and distribution update).  CUDA is synchronized at
+        # both boundaries so this is real elapsed GPU time, not launch time.
+        # Trace serialization is deliberately outside the interval.
+        iteration_seconds_per_batch: list[list[float]] = []
+        environment_batch_slices: list[list[int]] = []
         final_predictions: list[torch.Tensor] = []
         final_goals: list[torch.Tensor] = []
         final_costs: list[torch.Tensor] = []
@@ -145,6 +151,8 @@ class TracedCEMSolver(CEMSolver):
         for start_idx in range(0, self.n_envs, self.batch_size):
             end_idx = min(start_idx + self.batch_size, self.n_envs)
             current_bs = end_idx - start_idx
+            per_batch_seconds: list[float] = []
+            environment_batch_slices.append([start_idx, end_idx])
             batch_mean = mean[start_idx:end_idx]
             batch_var = var[start_idx:end_idx]
 
@@ -162,6 +170,9 @@ class TracedCEMSolver(CEMSolver):
 
             final_batch_cost = None
             for step in range(self.n_steps):
+                if torch.device(self.device).type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                iteration_start = time.perf_counter()
                 candidates = torch.randn(
                     current_bs,
                     self.num_samples,
@@ -198,6 +209,9 @@ class TracedCEMSolver(CEMSolver):
                 elite_candidates = candidates[batch_indices, elite_indices]
                 next_mean = elite_candidates.mean(dim=1)
                 next_var = elite_candidates.std(dim=1)
+                if torch.device(self.device).type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                per_batch_seconds.append(time.perf_counter() - iteration_start)
 
                 if self.trace_enabled:
                     records[step].append(
@@ -217,6 +231,8 @@ class TracedCEMSolver(CEMSolver):
                 batch_mean = next_mean
                 batch_var = next_var
                 final_batch_cost = elite_costs.mean(dim=1).cpu().tolist()
+
+            iteration_seconds_per_batch.append(per_batch_seconds)
 
             if self.selected_plan_enabled:
                 # A fresh single-sample dictionary avoids mutating the expanded
@@ -261,6 +277,14 @@ class TracedCEMSolver(CEMSolver):
                 "action_dim": self.action_dim,
                 "trace_file": f"decision_{decision_index:04d}.npz",
                 "array_shapes": {key: list(value.shape) for key, value in trace.items()},
+                "cem_iteration_seconds_per_batch": iteration_seconds_per_batch,
+                "cem_timing_semantics": (
+                    "per iteration real elapsed time around CEM sampling, model "
+                    "rollout, elite selection and distribution update; CUDA is "
+                    "synchronized before and after the interval; trace serialization "
+                    "is excluded"
+                ),
+                "environment_batch_slices": environment_batch_slices,
             }
             trace_path = self._write_trace(trace, metadata)
         selected_plan_path = None
@@ -286,7 +310,7 @@ class TracedCEMSolver(CEMSolver):
             outputs["trace_path"] = str(trace_path)
         if selected_plan_path is not None:
             outputs["selected_plan_path"] = str(selected_plan_path)
-        print(f"CEM solve time: {time.time() - start_time:.4f} seconds")
+        print(f"CEM solve time: {time.perf_counter() - start_time:.4f} seconds")
         if trace_path is not None:
             print(f"CEM trace saved to {trace_path}")
         if selected_plan_path is not None:
